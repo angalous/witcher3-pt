@@ -1,0 +1,31 @@
+name: Build DX11 proxy
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure x64
+        run: cmake -S . -B build -A x64
+      - name: Build static runtime
+        run: cmake --build build --config Release --parallel
+      - name: Compile shaders and smoke-test proxy
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Check DLL
+        shell: pwsh
+        run: |
+          if (!(Test-Path build/Release/d3d11.dll)) { throw "Missing DLL" }
+          $dumpbin = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
+          if ($dumpbin) { & $dumpbin.FullName /headers /exports /dependents build/Release/d3d11.dll }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: witcher3-dx11-path-tracer-x64
+          path: |
+            build/Release/d3d11.dll
+            pathtracer.ini
+            README.md
+          if-no-files-found: error
+
