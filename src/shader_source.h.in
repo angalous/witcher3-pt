@@ -1,0 +1,4 @@
+#pragma once
+static const char kShaderSource[] = R"WT_SHADER(
+@SHADER_SOURCE@
+)WT_SHADER";
