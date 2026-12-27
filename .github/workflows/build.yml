@@ -18,8 +18,6 @@ jobs:
         shell: pwsh
         run: |
           if (!(Test-Path build/Release/d3d11.dll)) { throw "Missing DLL" }
-          $dumpbin = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
-          if ($dumpbin) { & $dumpbin.FullName /headers /exports /dependents build/Release/d3d11.dll }
       - uses: actions/upload-artifact@v4
         with:
           name: witcher3-dx11-path-tracer-x64
