@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
+#include <atomic>
 
 Settings gSettings;
 std::recursive_mutex gMutex;
@@ -18,6 +19,10 @@ static HMODULE realModule;
 static std::once_flag initFlag, realFlag;
 static std::unordered_map<ID3D11VertexShader*, uint64_t> shaderHashes;
 static std::unordered_set<uint64_t> observations;
+static std::atomic<uint64_t> createdVS{0}, indexedCalls{0}, drawCalls{0}, indexedInstancedCalls{0}, instancedCalls{0}, deferredCalls{0};
+static std::atomic<unsigned> probeBudget[4]{};
+static thread_local bool internalDraw = false;
+static uint64_t presentCount = 0;
 
 static void LoadReal() {
     wchar_t path[MAX_PATH]{};
@@ -110,12 +115,18 @@ static bool Patch(void* object, size_t slot, void* replacement, void** original)
 }
 using CreateVSFn = HRESULT (STDMETHODCALLTYPE*)(ID3D11Device*,const void*,SIZE_T,ID3D11ClassLinkage*,ID3D11VertexShader**);
 using DrawIndexedFn = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT,INT);
+using DrawFn = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT);
+using IndexedInstancedFn = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT,UINT,INT,UINT);
+using InstancedFn = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT,UINT,UINT);
 using PresentFn = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*,UINT,UINT);
 using ResizeFn = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*,UINT,UINT,UINT,DXGI_FORMAT,UINT);
 using FactorySwapFn = HRESULT (STDMETHODCALLTYPE*)(IDXGIFactory*,IUnknown*,DXGI_SWAP_CHAIN_DESC*,IDXGISwapChain**);
 using FactoryHwndFn = HRESULT (STDMETHODCALLTYPE*)(IDXGIFactory2*,IUnknown*,HWND,const DXGI_SWAP_CHAIN_DESC1*,const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,IDXGIOutput*,IDXGISwapChain1**);
 static CreateVSFn origCreateVS;
 static DrawIndexedFn origDraw;
+static DrawFn origDrawPlain;
+static IndexedInstancedFn origIndexedInstanced;
+static InstancedFn origInstanced;
 static PresentFn origPresent;
 static ResizeFn origResize;
 static FactorySwapFn origFactorySwap;
@@ -125,27 +136,53 @@ static HRESULT STDMETHODCALLTYPE CreateVS(ID3D11Device* d,const void* bytes,SIZE
     if (SUCCEEDED(hr) && out && *out && bytes) {
         std::lock_guard<std::recursive_mutex> lock(gMutex);
         shaderHashes[*out] = HashBytes(bytes,len);
+        if (!internalDraw) ++createdVS;
     }
     return hr;
 }
+// Sample early calls and every 128th call thereafter. No GPU readback.
+static void Probe(ID3D11DeviceContext* c, unsigned kind) {
+    if (internalDraw) return;
+    if (c->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE) { ++deferredCalls; return; }
+    if (kind==0) ++indexedCalls;
+    else if (kind==1) ++drawCalls;
+    else if (kind==2) ++indexedInstancedCalls;
+    else ++instancedCalls;
+    unsigned ordinal=probeBudget[kind].fetch_add(1,std::memory_order_relaxed);
+    if (ordinal>=2 && (ordinal%128)!=0) return;
+    std::lock_guard<std::recursive_mutex> lock(gMutex);
+    ComPtr<ID3D11VertexShader> vs; c->VSGetShader(vs.GetAddressOf(),nullptr,nullptr);
+    uint64_t hash=ShaderHash(vs.Get());
+    ComPtr<ID3D11Buffer> vb; UINT stride=0, offset=0;
+    c->IAGetVertexBuffers(0,1,vb.GetAddressOf(),&stride,&offset);
+    D3D11_PRIMITIVE_TOPOLOGY topology; c->IAGetPrimitiveTopology(&topology);
+    uint64_t key=hash ^ (uint64_t(stride)<<32) ^ (uint64_t(topology)<<48) ^ (uint64_t(kind)<<60) ^ (vs?1ull<<59:0);
+    if (observations.size()<128 && observations.insert(key).second)
+        Log("Draw sample kind=%u VS=%s hash=0x%016llX stride=%u topology=%u",
+            kind,vs?(hash?"known":"untracked"):"null",hash,stride,unsigned(topology));
+}
 static void STDMETHODCALLTYPE DrawIndexed(ID3D11DeviceContext* c,UINT n,UINT s,INT b) {
-    if (c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && gSettings.enabled) {
+    Probe(c,0);
+    if (!internalDraw && c->GetType()==D3D11_DEVICE_CONTEXT_IMMEDIATE) {
         std::lock_guard<std::recursive_mutex> lock(gMutex);
-        ComPtr<ID3D11VertexShader> vs; c->VSGetShader(vs.GetAddressOf(),nullptr,nullptr);
-        uint64_t hash = ShaderHash(vs.Get());
-        if (!gSettings.shaderHash) {
-            ComPtr<ID3D11Buffer> vb; UINT stride=0, offset=0;
-            c->IAGetVertexBuffers(0,1,vb.GetAddressOf(),&stride,&offset);
-            D3D11_PRIMITIVE_TOPOLOGY topology; c->IAGetPrimitiveTopology(&topology);
-            uint64_t key = hash ^ (uint64_t(stride)<<32) ^ (uint64_t(topology)<<48);
-            if (hash && observations.size()<128 && observations.insert(key).second)
-                Log("Observed VS FNV1a64=0x%016llX stride=%u topology=%u",hash,stride,unsigned(topology));
-        } else if (hash == gSettings.shaderHash) {
-            try { CaptureDraw(c,n,s,b); }
-            catch (...) { gSettings.enabled=false; Log("Capture failed; mod disabled."); }
+        if (gSettings.enabled && gSettings.shaderHash) {
+            ComPtr<ID3D11VertexShader> vs; c->VSGetShader(vs.GetAddressOf(),nullptr,nullptr);
+            if (ShaderHash(vs.Get())==gSettings.shaderHash) {
+                try { CaptureDraw(c,n,s,b); }
+                catch (...) { gSettings.enabled=false; Log("Capture failed; mod disabled."); }
+            }
         }
     }
     origDraw(c,n,s,b);
+}
+static void STDMETHODCALLTYPE DrawPlain(ID3D11DeviceContext* c,UINT n,UINT s) {
+    Probe(c,1); origDrawPlain(c,n,s);
+}
+static void STDMETHODCALLTYPE DrawIndexedInstanced(ID3D11DeviceContext* c,UINT n,UINT instances,UINT s,INT b,UINT first) {
+    Probe(c,2); origIndexedInstanced(c,n,instances,s,b,first);
+}
+static void STDMETHODCALLTYPE DrawInstanced(ID3D11DeviceContext* c,UINT n,UINT instances,UINT s,UINT first) {
+    Probe(c,3); origInstanced(c,n,instances,s,first);
 }
 static HRESULT STDMETHODCALLTYPE Present(IDXGISwapChain* chain,UINT sync,UINT flags) {
     if (!(flags & DXGI_PRESENT_TEST)) {
@@ -154,9 +191,18 @@ static HRESULT STDMETHODCALLTYPE Present(IDXGISwapChain* chain,UINT sync,UINT fl
         bool now = (GetAsyncKeyState(VK_F2)&0x8000)!=0;
         if (now && !down) { gSettings.enabled=!gSettings.enabled; Log("F2: %s",gSettings.enabled?"on":"off"); }
         down=now;
+        ++presentCount;
+        for (auto& budget:probeBudget) budget.store(0,std::memory_order_relaxed);
+        if (presentCount==1 || presentCount%300==0) {
+            Log("Probe presents=%llu VScreated=%llu DrawIndexed=%llu Draw=%llu DrawIndexedInstanced=%llu DrawInstanced=%llu deferred=%llu",
+                presentCount,createdVS.exchange(0),indexedCalls.exchange(0),drawCalls.exchange(0),
+                indexedInstancedCalls.exchange(0),instancedCalls.exchange(0),deferredCalls.exchange(0));
+        }
         if (gSettings.enabled && gSettings.shaderHash && gSettings.stride) {
+            internalDraw=true;
             try { RenderFrame(chain); }
             catch (...) { gSettings.enabled=false; Log("Rendering failed; mod disabled."); }
+            internalDraw=false;
         }
         EndCaptureFrame();
     }
@@ -183,9 +229,14 @@ static HRESULT STDMETHODCALLTYPE FactoryHwnd(IDXGIFactory2* f,IUnknown* d,HWND w
 void HookDevice(ID3D11Device* d) {
     if (!d) return;
     std::lock_guard<std::recursive_mutex> lock(gMutex);
-    Patch(d,12,reinterpret_cast<void*>(CreateVS),reinterpret_cast<void**>(&origCreateVS));
+    bool vsHook=Patch(d,12,reinterpret_cast<void*>(CreateVS),reinterpret_cast<void**>(&origCreateVS));
     ComPtr<ID3D11DeviceContext> ctx; d->GetImmediateContext(ctx.GetAddressOf());
-    Patch(ctx.Get(),12,reinterpret_cast<void*>(DrawIndexed),reinterpret_cast<void**>(&origDraw));
+    bool indexedHook=Patch(ctx.Get(),12,reinterpret_cast<void*>(DrawIndexed),reinterpret_cast<void**>(&origDraw));
+    bool drawHook=Patch(ctx.Get(),13,reinterpret_cast<void*>(DrawPlain),reinterpret_cast<void**>(&origDrawPlain));
+    bool indexedInstanceHook=Patch(ctx.Get(),20,reinterpret_cast<void*>(DrawIndexedInstanced),reinterpret_cast<void**>(&origIndexedInstanced));
+    bool instanceHook=Patch(ctx.Get(),21,reinterpret_cast<void*>(DrawInstanced),reinterpret_cast<void**>(&origInstanced));
+    Log("Hooks VS=%d DrawIndexed=%d Draw=%d DrawIndexedInstanced=%d DrawInstanced=%d",
+        vsHook,indexedHook,drawHook,indexedInstanceHook,instanceHook);
     ComPtr<IDXGIDevice> gd; ComPtr<IDXGIAdapter> adapter; ComPtr<IDXGIFactory> factory;
     if (SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(gd.GetAddressOf()))) &&
         SUCCEEDED(gd->GetAdapter(adapter.GetAddressOf())) &&
