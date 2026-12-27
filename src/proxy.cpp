@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include <algorithm>
 #include <atomic>
+#include <d3d11_1.h>
 
 Settings gSettings;
 std::recursive_mutex gMutex;
@@ -20,7 +21,10 @@ static std::once_flag initFlag, realFlag;
 static std::unordered_map<ID3D11VertexShader*, uint64_t> shaderHashes;
 static std::unordered_set<uint64_t> observations;
 static std::atomic<uint64_t> createdVS{0}, indexedCalls{0}, drawCalls{0}, indexedInstancedCalls{0}, instancedCalls{0}, deferredCalls{0};
+static std::atomic<uint64_t> deferredCreated{0}, commandLists{0}, autoDraws{0}, indexedIndirect{0}, indirectDraws{0};
 static std::atomic<unsigned> probeBudget[4]{};
+// Extra hooks can have different implementations on immediate and deferred contexts.
+static std::unordered_map<void**,std::unordered_map<size_t,void*>> extraOriginals;
 static thread_local bool internalDraw = false;
 static uint64_t presentCount = 0;
 
@@ -143,8 +147,9 @@ static HRESULT STDMETHODCALLTYPE CreateVS(ID3D11Device* d,const void* bytes,SIZE
 // Sample early calls and every 128th call thereafter. No GPU readback.
 static void Probe(ID3D11DeviceContext* c, unsigned kind) {
     if (internalDraw) return;
-    if (c->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE) { ++deferredCalls; return; }
-    if (kind==0) ++indexedCalls;
+    bool deferred=c->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE;
+    if (deferred) ++deferredCalls;
+    else if (kind==0) ++indexedCalls;
     else if (kind==1) ++drawCalls;
     else if (kind==2) ++indexedInstancedCalls;
     else ++instancedCalls;
@@ -156,10 +161,10 @@ static void Probe(ID3D11DeviceContext* c, unsigned kind) {
     ComPtr<ID3D11Buffer> vb; UINT stride=0, offset=0;
     c->IAGetVertexBuffers(0,1,vb.GetAddressOf(),&stride,&offset);
     D3D11_PRIMITIVE_TOPOLOGY topology; c->IAGetPrimitiveTopology(&topology);
-    uint64_t key=hash ^ (uint64_t(stride)<<32) ^ (uint64_t(topology)<<48) ^ (uint64_t(kind)<<60) ^ (vs?1ull<<59:0);
+    uint64_t key=hash ^ (uint64_t(stride)<<32) ^ (uint64_t(topology)<<48) ^ (uint64_t(kind)<<60) ^ (vs?1ull<<59:0) ^ (deferred?1ull<<58:0);
     if (observations.size()<128 && observations.insert(key).second)
-        Log("Draw sample kind=%u VS=%s hash=0x%016llX stride=%u topology=%u",
-            kind,vs?(hash?"known":"untracked"):"null",hash,stride,unsigned(topology));
+        Log("Draw sample kind=%u context=%s VS=%s hash=0x%016llX stride=%u topology=%u",
+            kind,deferred?"deferred":"immediate",vs?(hash?"known":"untracked"):"null",hash,stride,unsigned(topology));
 }
 static void STDMETHODCALLTYPE DrawIndexed(ID3D11DeviceContext* c,UINT n,UINT s,INT b) {
     Probe(c,0);
@@ -184,6 +189,79 @@ static void STDMETHODCALLTYPE DrawIndexedInstanced(ID3D11DeviceContext* c,UINT n
 static void STDMETHODCALLTYPE DrawInstanced(ID3D11DeviceContext* c,UINT n,UINT instances,UINT s,UINT first) {
     Probe(c,3); origInstanced(c,n,instances,s,first);
 }
+// Deferred contexts record commands. Their resources are not read back here.
+template<class Fn> static Fn ExtraOriginal(ID3D11DeviceContext* c,size_t slot) {
+    std::lock_guard<std::recursive_mutex> lock(gMutex);
+    auto table=*reinterpret_cast<void***>(c);
+    return reinterpret_cast<Fn>(extraOriginals.at(table).at(slot));
+}
+static void STDMETHODCALLTYPE DeferredIndexed(ID3D11DeviceContext* c,UINT n,UINT s,INT b) {
+    Probe(c,0); ExtraOriginal<DrawIndexedFn>(c,12)(c,n,s,b);
+}
+static void STDMETHODCALLTYPE DeferredPlain(ID3D11DeviceContext* c,UINT n,UINT s) {
+    Probe(c,1); ExtraOriginal<DrawFn>(c,13)(c,n,s);
+}
+static void STDMETHODCALLTYPE DeferredIndexedInstanced(ID3D11DeviceContext* c,UINT n,UINT instances,UINT s,INT b,UINT first) {
+    Probe(c,2); ExtraOriginal<IndexedInstancedFn>(c,20)(c,n,instances,s,b,first);
+}
+static void STDMETHODCALLTYPE DeferredInstanced(ID3D11DeviceContext* c,UINT n,UINT instances,UINT s,UINT first) {
+    Probe(c,3); ExtraOriginal<InstancedFn>(c,21)(c,n,instances,s,first);
+}
+using AutoFn=void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*);
+using IndirectFn=void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11Buffer*,UINT);
+using ExecuteFn=void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11CommandList*,BOOL);
+static void STDMETHODCALLTYPE DrawAutoHook(ID3D11DeviceContext* c) {
+    ++autoDraws; ExtraOriginal<AutoFn>(c,38)(c);
+}
+static void STDMETHODCALLTYPE IndexedIndirectHook(ID3D11DeviceContext* c,ID3D11Buffer* b,UINT offset) {
+    ++indexedIndirect; ExtraOriginal<IndirectFn>(c,39)(c,b,offset);
+}
+static void STDMETHODCALLTYPE IndirectHook(ID3D11DeviceContext* c,ID3D11Buffer* b,UINT offset) {
+    ++indirectDraws; ExtraOriginal<IndirectFn>(c,40)(c,b,offset);
+}
+static void STDMETHODCALLTYPE ExecuteHook(ID3D11DeviceContext* c,ID3D11CommandList* list,BOOL restore) {
+    ++commandLists; ExtraOriginal<ExecuteFn>(c,58)(c,list,restore);
+}
+static void PatchExtra(ID3D11DeviceContext* c,size_t slot,void* replacement) {
+    auto table=*reinterpret_cast<void***>(c);
+    if(table[slot]==replacement) return;
+    auto& original=extraOriginals[table][slot];
+    Patch(c,slot,replacement,&original);
+}
+static void HookExtraContext(ID3D11DeviceContext* c,bool deferred) {
+    if(!c) return;
+    std::lock_guard<std::recursive_mutex> lock(gMutex);
+    auto table=*reinterpret_cast<void***>(c);
+    if(deferred) {
+        // Some runtimes share the immediate context vtable. Its hooks already handle deferred calls.
+        if(table[12]!=reinterpret_cast<void*>(DrawIndexed))
+            PatchExtra(c,12,reinterpret_cast<void*>(DeferredIndexed));
+        if(table[13]!=reinterpret_cast<void*>(DrawPlain))
+            PatchExtra(c,13,reinterpret_cast<void*>(DeferredPlain));
+        if(table[20]!=reinterpret_cast<void*>(DrawIndexedInstanced))
+            PatchExtra(c,20,reinterpret_cast<void*>(DeferredIndexedInstanced));
+        if(table[21]!=reinterpret_cast<void*>(DrawInstanced))
+            PatchExtra(c,21,reinterpret_cast<void*>(DeferredInstanced));
+    }
+    PatchExtra(c,38,reinterpret_cast<void*>(DrawAutoHook));
+    PatchExtra(c,39,reinterpret_cast<void*>(IndexedIndirectHook));
+    PatchExtra(c,40,reinterpret_cast<void*>(IndirectHook));
+    PatchExtra(c,58,reinterpret_cast<void*>(ExecuteHook));
+}
+using DeferredCreateFn=HRESULT (STDMETHODCALLTYPE*)(ID3D11Device*,UINT,ID3D11DeviceContext**);
+using DeferredCreate1Fn=HRESULT (STDMETHODCALLTYPE*)(ID3D11Device1*,UINT,ID3D11DeviceContext1**);
+static DeferredCreateFn origDeferredCreate;
+static DeferredCreate1Fn origDeferredCreate1;
+static HRESULT STDMETHODCALLTYPE CreateDeferredHook(ID3D11Device* d,UINT flags,ID3D11DeviceContext** out) {
+    HRESULT hr=origDeferredCreate(d,flags,out);
+    if(SUCCEEDED(hr) && out && *out) { ++deferredCreated; HookExtraContext(*out,true); }
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE CreateDeferred1Hook(ID3D11Device1* d,UINT flags,ID3D11DeviceContext1** out) {
+    HRESULT hr=origDeferredCreate1(d,flags,out);
+    if(SUCCEEDED(hr) && out && *out) { ++deferredCreated; HookExtraContext(*out,true); }
+    return hr;
+}
 static HRESULT STDMETHODCALLTYPE Present(IDXGISwapChain* chain,UINT sync,UINT flags) {
     if (!(flags & DXGI_PRESENT_TEST)) {
         std::lock_guard<std::recursive_mutex> lock(gMutex);
@@ -197,6 +275,9 @@ static HRESULT STDMETHODCALLTYPE Present(IDXGISwapChain* chain,UINT sync,UINT fl
             Log("Probe presents=%llu VScreated=%llu DrawIndexed=%llu Draw=%llu DrawIndexedInstanced=%llu DrawInstanced=%llu deferred=%llu",
                 presentCount,createdVS.exchange(0),indexedCalls.exchange(0),drawCalls.exchange(0),
                 indexedInstancedCalls.exchange(0),instancedCalls.exchange(0),deferredCalls.exchange(0));
+            Log("Probe deferredCreated=%llu commandLists=%llu DrawAuto=%llu indexedIndirect=%llu indirect=%llu",
+                deferredCreated.exchange(0),commandLists.exchange(0),autoDraws.exchange(0),
+                indexedIndirect.exchange(0),indirectDraws.exchange(0));
         }
         if (gSettings.enabled && gSettings.shaderHash && gSettings.stride) {
             internalDraw=true;
@@ -235,8 +316,14 @@ void HookDevice(ID3D11Device* d) {
     bool drawHook=Patch(ctx.Get(),13,reinterpret_cast<void*>(DrawPlain),reinterpret_cast<void**>(&origDrawPlain));
     bool indexedInstanceHook=Patch(ctx.Get(),20,reinterpret_cast<void*>(DrawIndexedInstanced),reinterpret_cast<void**>(&origIndexedInstanced));
     bool instanceHook=Patch(ctx.Get(),21,reinterpret_cast<void*>(DrawInstanced),reinterpret_cast<void**>(&origInstanced));
-    Log("Hooks VS=%d DrawIndexed=%d Draw=%d DrawIndexedInstanced=%d DrawInstanced=%d",
-        vsHook,indexedHook,drawHook,indexedInstanceHook,instanceHook);
+    bool deferredHook=Patch(d,27,reinterpret_cast<void*>(CreateDeferredHook),reinterpret_cast<void**>(&origDeferredCreate));
+    ComPtr<ID3D11Device1> d1;
+    bool deferred1Hook=false;
+    if(SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(d1.GetAddressOf()))))
+        deferred1Hook=Patch(d1.Get(),44,reinterpret_cast<void*>(CreateDeferred1Hook),reinterpret_cast<void**>(&origDeferredCreate1));
+    HookExtraContext(ctx.Get(),false);
+    Log("Hooks VS=%d DrawIndexed=%d Draw=%d DrawIndexedInstanced=%d DrawInstanced=%d deferred=%d deferred1=%d",
+        vsHook,indexedHook,drawHook,indexedInstanceHook,instanceHook,deferredHook,deferred1Hook);
     ComPtr<IDXGIDevice> gd; ComPtr<IDXGIAdapter> adapter; ComPtr<IDXGIFactory> factory;
     if (SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(gd.GetAddressOf()))) &&
         SUCCEEDED(gd->GetAdapter(adapter.GetAddressOf())) &&
